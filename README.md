@@ -1,145 +1,141 @@
+# RAG over LLM Research Papers (Django, pgvector, LangGraph, Ollama)
 
-***
+A retrieval-augmented question answering service over a collection of LLM research papers. It
+ingests PDFs, stores chunk embeddings in PostgreSQL with **pgvector**, and answers questions with a
+two-step **LangGraph** workflow (retrieve, then generate) using a **local Mistral model through
+Ollama**. Nothing is sent to a hosted API.
 
-# Asynchronous Agentic RAG Architecture
+It also tracks query latency and retrieval similarity, and includes a terminal chat client for
+testing.
 
+## How it works
 
-## Tech Stack
-
-* **Web Framework:** Django / Django REST Framework
-* **Agentic Orchestration:** LangGraph
-* **Vector Database:** PostgreSQL with `pgvector` 
-* **State Management & Queue:** Redis
-* **Embeddings:** SentenceTransformers 
-* **Local LLM:** Ollama (`mistral`)
-* **PDF Parsing:** PyMuPDF 
-
----
-
-## Prerequisites
-
-Before you begin, ensure you have the following installed and running on your system:
-* Python 3.10+
-* PostgreSQL 15+
-* Redis Server
-* [Ollama](https://ollama.com/) (with the `mistral` model pulled)
-
----
-
-## Installation & Setup
-
-### 1. Clone the repository and navigate to the directory:**
-```bash
-git clone https://github.com/yourusername/your-repo-name.git
-cd your-repo-name
+```mermaid
+flowchart LR
+    PDF[PDF folder] -->|PyMuPDF| Split[600-character chunks<br/>100 overlap]
+    Split -->|all-MiniLM-L6-v2| DB[(PostgreSQL + pgvector<br/>384-dim vectors)]
+    Q[Question] --> R[retrieve node<br/>top 3 by inner product]
+    DB --> R
+    R --> G[generate node<br/>Mistral via Ollama]
+    G --> A[Answer + similarity]
 ```
 
-### 2. Create and activate a virtual environment:**
-```bash
-python -m venv venv
-source venv/bin/activate  # On Windows use: venv\Scripts\activate
-```
+- **Ingestion** (`POST /api/ingest/`): reads every PDF in a folder with PyMuPDF and splits the
+  text with LangChain's `RecursiveCharacterTextSplitter` (600 characters, 100 overlap). Each chunk
+  is embedded with `all-MiniLM-L6-v2` (normalised) and bulk-inserted into a pgvector column.
+- **Retrieval:** the question is embedded and the 3 nearest chunks are fetched by maximum inner
+  product. The node also records the average cosine similarity of those chunks.
+- **Generation:** Mistral (through Ollama's REST API) is prompted to answer **only** from the
+  retrieved context. If nothing is retrieved, the service returns "No context found".
+- **Metrics** (`GET /api/metrics/`): queries served, P50 latency, average retrieval similarity and
+  average query-vector norm, held in memory.
 
-### 3. Install the dependencies:**
+## Tech stack
+
+| Layer | Choice |
+|---|---|
+| API | Django 5, Django REST Framework |
+| Orchestration | LangGraph `StateGraph` |
+| Vector store | PostgreSQL + pgvector |
+| Embeddings | SentenceTransformers `all-MiniLM-L6-v2` (384 dimensions) |
+| LLM | Mistral, served locally by Ollama |
+| PDF parsing | PyMuPDF |
+
+## Setup
+
+**Prerequisites:** Python 3.10+, PostgreSQL with the `vector` extension, and
+[Ollama](https://ollama.com/).
+
 ```bash
+git clone https://github.com/RakeshJayavelu/RAG-based-Agentic-System.git
+cd RAG-based-Agentic-System
+python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 4. Set up the Database:**
-Ensure your PostgreSQL server is running. Create a database (e.g., `ragdb2`) and enable the vector extension:
+Create the database and enable pgvector:
+
 ```sql
 CREATE DATABASE ragdb2;
 \c ragdb2
 CREATE EXTENSION IF NOT EXISTS vector;
 ```
 
-### 5. Apply Database Migrations:**
+Set your PostgreSQL user and password in `DATABASES` in `ragLLM/settings.py`, then run the
+migrations:
+
 ```bash
-python manage.py makemigrations
 python manage.py migrate
 ```
 
-### 6. Start Local Dependencies:**
-Make sure Ollama are running in the background:
+Pull and start the model:
+
 ```bash
-# Ensure Ollama has the Mistral model
 ollama pull mistral
 ollama serve
 ```
 
-### 7. Data Seeding (Ingest Documents):**
-Before querying the agent, you must populate the vector database with the project dataset.
+## Load the papers
 
-1.  **Download the Dataset:** https://www.kaggle.com/datasets/ruchi798/100-llm-papers-to-explore?select=1909.08053.pdf
-2.  **Prepare the folder:** Extract the PDFs into a folder named `dataset` in the project root.
-3.  **Start the Django server:**
-    ```bash
-    python manage.py runserver
-    ```
-4.  **Trigger Ingestion:** Open a new terminal and run the following command to process the PDFs:
-    ```bash
-    # Mac/Linux
-    curl -X POST http://localhost:8000/api/ingest/ -H "Content-Type: application/json" -d '{"directory_path": "dataset"}'
+1. Download the [100 LLM Papers to Explore](https://www.kaggle.com/datasets/ruchi798/100-llm-papers-to-explore)
+   dataset from Kaggle and extract the PDFs into a `dataset/` folder in the project root.
+2. Start the server: `python manage.py runserver`
+3. In another terminal, trigger ingestion:
 
-    # Windows (PowerShell)
-    Invoke-RestMethod -Uri http://localhost:8000/api/ingest/ -Method Post -ContentType "application/json" -Body '{"directory_path": "dataset"}'
-    ```
-
-### 8. Verify & Chat:**
-To verify the system is live, navigate to the chatbot folder and start a session:
 ```bash
-cd "terminal chatbot"
-python chatbot.py
+curl -X POST http://localhost:8000/api/ingest/ \
+  -H "Content-Type: application/json" \
+  -d '{"directory_path": "dataset"}'
 ```
 
----
+## Ask questions
 
-## Running the Application with Terminal Chatbot Client
+With the server running, start the terminal client:
 
-To test the agent's performance and system metrics in isolation without building a full frontend, this project includes a dedicated terminal testing client. 
-
-This client allows you to interact with the LLM in real-time, monitor request latency (verifying the asynchronous offloading), and track mathematical drift.
-
-**How to use the client:**
-
-You will need to run the server and the client simultaneously in two separate terminal windows.
-
-**Terminal 1 (Start the Backend):**
 ```bash
-# From the root of your project
-python manage.py runserver
+python terminalchatbot/chatbot.py
 ```
 
-**Terminal 2 (Start the Client):**
-```bash
-# Navigate to the testing folder
-cd "terminal chatbot"
-python chatbot.py
+Type a question to get an answer with its retrieval similarity and request time. Commands:
+
+| Command | What it does |
+|---|---|
+| `/health` | Server and PostgreSQL status |
+| `/metrics` or `/stats` | Queries served, P50 latency, average similarity, average query norm |
+| `exit` or `quit` | End the session |
+
+## API
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/api/health/` | none | Server and PostgreSQL status |
+| POST | `/api/ingest/` | `{"directory_path": "dataset"}` | Number of chunks ingested |
+| POST | `/api/query/` | `{"question": "..."}` | Answer and average retrieval similarity |
+| GET | `/api/metrics/` | none | Query count, P50 latency, average similarity, average query norm |
+
+## Limitations
+
+- **Requests are synchronous:** each query blocks until Mistral responds (30-second timeout), and
+  ingestion runs inside the request.
+- **Metrics live in memory** and reset when the server restarts.
+- **No vector index:** retrieval scans the table, which is fine for this dataset size. An HNSW
+  index would help at larger scale.
+- **Query embeddings are z-score standardised**, while stored chunks are unit-normalised. The
+  query norm is therefore about √384 ≈ 19.6, not 1, so the metrics endpoint's `drift_alert` is
+  always on. Ranking by inner product is unaffected, because every query is scaled the same way.
+- **Development settings:** `DEBUG = True` and Django's default development secret key. Not for
+  deployment as-is.
+- **No automated evaluation** of answer quality yet.
+
+## Project structure
+
 ```
-
-**Available Client Commands:**
-Once the chatbot is running, you can chat directly with the LLM or use the following system commands:
-* `/health` - Checks the live status of the Django server, PostgreSQL database, and Ollama connection.
-* `/metrics` (or `/stats`) - Displays the P50 latency, average cosine similarity, and real-time alerts for vector normalization drift.
-* `exit` (or `quit`) - Ends the session.
-
-
-## API Endpoints
-
-### 1. Health Check
-* **GET** `/api/health/`
-* Checks the connection status of the Django app, PostgreSQL database, and local Ollama instance.
-
-### 2. Ingest Documents
-* **POST** `/api/ingest/`
-* **Body:** `{"directory_path": "/absolute/path/to/your/pdfs"}`
-* Parses all PDFs in the directory, chunks the text, calculates embeddings (with mathematical normalization), and saves them to the HNSW index.
-
-### 3. Query the Agent
-* **POST** `/api/query/`
-* **Body:** `{"question": "What is the architecture of..."}`
-* Triggers the LangGraph workflow to retrieve context via semantic search, generate an answer using Mistral, and calculate vector drift metrics.
-
-### 4. Metrics Dashboard
-* **GET** `/api/metrics/`
-* Returns system health and performance stats, including P50/P95 latency, average cosine similarity, and real-time alerts for mathematical drift.
+api/graph.py               LangGraph workflow: retrieve and generate nodes
+api/views.py               ingest and metrics endpoints
+api/query.py               query endpoint
+api/health.py              health check
+api/models.py              DocumentChunk model with a 384-dimension VectorField
+api/utils.py               in-memory metrics store
+ragLLM/settings.py         Django settings (database connection)
+terminalchatbot/chatbot.py terminal client
+```
